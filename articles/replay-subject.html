@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>When a Subscriber Emits Mid-Replay: Debugging Reentrant Emissions in a Python ReplaySubject — Ridham Bhalla</title>
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<header class="site"><a href="../index.html">Ridham Bhalla · Writing Samples</a></header>
+<main>
+<article>
+<h1>When a Subscriber Emits Mid-Replay: Debugging Reentrant Emissions in a Python ReplaySubject</h1>
+<p>A buffered replay should be a snapshot in time — until a subscriber changes the past while you're still reading it.</p>
+<h2>The setup</h2>
+<p>ReplaySubject is a small but widely useful primitive in reactive programming: unlike a plain Subject, which only delivers values emitted after subscription, a ReplaySubject remembers a fixed window of the most recent values and replays them to every new subscriber. It's the tool you reach for when a late-joining component needs to catch up on recent state — for example, the last N messages on a socket, or the most recent sensor readings on a telemetry stream.</p>
+<p>In lateralus-lang, the Python reactive library I contribute to, ReplaySubject keeps a bounded <code>collections.deque</code> as its buffer and relies on a base Subject to manage observers. Publishing appends to the deque and notifies every observer; subscribing registers the observer and then replays everything currently buffered.</p>
+<p>That simple design hides a reentrancy hazard that surfaced in bug-fix PR #2999: <strong>a subscriber can emit back into the subject while the subject is still replaying buffered values to it.</strong> The emit mutates the same deque that is being iterated, and the replay is no longer a consistent snapshot.</p>
+<h2>The bug: reentrant emit</h2>
+<p>Here is a minimal reproduction based on the library's actual API (<code>ReplaySubject</code>, <code>emit</code>, <code>subscribe</code>):</p>
+<pre><code>from lateralus_lang.reactive import ReplaySubject
+
+subject = ReplaySubject(buffer_size=2)
+subject.emit(1)
+subject.emit(2)
+
+
+def receive(value):
+    print("received:", value)
+    if value == 1:
+        # Reentrant emit: mutates self._buffer while replay iterates it
+        subject.emit(3)
+
+
+subject.subscribe(receive)</code></pre>
+<p>On the unfixed code this raises:</p>
+<pre><code>Traceback (most recent call last):
+  File "repro.py", line 12, in &lt;module&gt;
+    subject.subscribe(receive)
+  File "lateralus_lang/reactive.py", line 635, in subscribe
+    for v in self._buffer:
+RuntimeError: deque mutated during iteration</code></pre>
+<p>The failure is precise. <code>subscribe</code> iterates the live <code>self._buffer</code> deque while delivering values to the new subscriber. When <code>receive(1)</code> calls <code>subject.emit(3)</code>, <code>emit</code> appends <code>3</code> to the same deque, structurally mutating it mid-iteration. CPython detects that and raises <code>RuntimeError: deque mutated during iteration</code>. Because <code>super().subscribe()</code> already registered the observer before the replay loop, the exception leaves a live subscriber with no disposable <code>Subscription</code> handle, and the buffered value <code>2</code> (the remaining item after the mutation point) is never delivered. The caller sees only <code>received: 1</code>.</p>
+<h2>Why it happens</h2>
+<p>The root cause is the ordering inside <code>ReplaySubject.subscribe</code>:</p>
+<ol><li>The observer is registered via <code>super().subscribe(...)</code>.</li><li>The subject immediately replays <code>self._buffer</code> by iterating the live deque.</li><li>During that iteration, the subscriber calls <code>subject.emit(...)</code>, which appends to <code>self._buffer</code>.</li></ol>
+<p>Because iteration happens over the live deque rather than a frozen copy, step 3 corrupts step 2. Two things break:</p>
+<ul><li><strong>The replay raises.</strong> Mutating a <code>deque</code> while iterating it triggers <code>RuntimeError: deque mutated during iteration</code>, so <code>subscribe</code> itself throws and returns no <code>Subscription</code>.</li><li><strong>Buffered values are lost.</strong> Any items still waiting in the deque after the mutation point are never delivered to the new subscriber.</li></ul>
+<p>In short: the observer is registered <em>before</em> the replay, so it can reach back into the subject and mutate the very collection being replayed.</p>
+<h2>The fix: snapshot before you replay</h2>
+<p>The fix in PR #2999 takes a snapshot of the buffer before iterating, so reentrant emits can only affect future deliveries, not the replay in progress. The actual diff:</p>
+<pre><code>     def subscribe(self, on_next=None, on_error=None, on_complete=None) -&gt; Subscription:
++        """Subscribe and replay up to ``buffer_size`` most recent values.
++
++        The replay buffer is snapshotted before delivery so that a reentrant
++        ``emit`` inside a subscriber callback cannot mutate the buffer while it
++        is being iterated (which previously raised ``RuntimeError`` and left
++        the new subscriber registered without a disposable handle).
++        """
+         sub = super().subscribe(on_next, on_error, on_complete)
+         if on_next:
+-            for v in self._buffer:
++            for v in list(self._buffer):
+                 on_next(v)
+         return sub</code></pre>
+<p><code>list(self._buffer)</code> materializes the current contents into a plain list. The replay loop reads from that snapshot, while <code>self._buffer.append(...)</code> from a reentrant <code>emit</code> mutates only the live deque. The subscriber still receives every value buffered at subscription time, exactly once, in order — and its own reentrant emit is delivered as part of the normal emission flow rather than corrupting the current replay.</p>
+<p>The publishing path is unchanged:</p>
+<pre><code>    def emit(self, value):
+        self._buffer.append(value)
+        super().emit(value)</code></pre>
+<h2>Before and after</h2>
+<p><strong>Before the fix</strong>, subscribing to a subject holding <code>[1, 2]</code> with the reentrant <code>receive</code> callback prints:</p>
+<pre><code>received: 1
+# RuntimeError: deque mutated during iteration
+# subscribe raises; the caller gets no Subscription handle
+# value 2 is never delivered</code></pre>
+<p><strong>After the fix</strong>, the same subscription prints:</p>
+<pre><code>received: 1
+received: 3
+received: 2</code></pre>
+<p><code>3</code> is emitted reentrantly right after <code>1</code>, then the snapshot replay continues with <code>2</code>. The history is stable, complete, and delivered exactly once.</p>
+<h2>Verification</h2>
+<p>The regression test added in PR #2999 (<code>tests/test_reactive.py::test_subscribe_reentrant_emit_does_not_raise</code>) encodes the exact issue reproduction:</p>
+<pre><code>def test_subscribe_reentrant_emit_does_not_raise(self):
+    subj = ReplaySubject(buffer_size=2)
+    subj.emit(1)
+    subj.emit(2)
+    seen = []
+
+    def receive(value):
+        seen.append(value)
+        if value == 1:
+            subj.emit(3)
+
+    sub = subj.subscribe(receive)
+    assert seen == [1, 3, 2], seen
+    subj.emit(4)
+    assert seen == [1, 3, 2, 4], seen
+    sub.unsubscribe()
+    subj.emit(5)
+    assert 5 not in seen</code></pre>
+<p>This asserts:</p>
+<ol><li>no <code>RuntimeError</code> is raised during reentrant emit;</li><li>delivery order is exactly <code>[1, 3, 2]</code> — the nested <code>emit(3)</code> lands immediately after <code>1</code>, then the snapshot replay continues with <code>2</code>;</li><li>a later <code>emit(4)</code> is delivered normally (<code>[1, 3, 2, 4]</code>);</li><li><code>unsubscribe()</code> works — after it, <code>emit(5)</code> is not seen.</li></ol>
+<p>Running the suite on the fixed code:</p>
+<pre><code>$ pytest tests/test_reactive.py -q
+52 passed in 0.37s</code></pre>
+<p>All 52 tests pass, including the new reentrant-replay regression test. The unfixed code fails this test with <code>RuntimeError</code> before the first assertion.</p>
+<h2>Lessons for reactive and event-stream design</h2>
+<p>This bug is small in code but representative of a broader class of issues in event systems:</p>
+<ul><li><strong>Reentrancy is the enemy of iteration.</strong> Whenever a callback can trigger the same code path that invoked it, iterate over a snapshot, not the live collection.</li><li><strong>Separate "publish" from "replay."</strong> Replay should read a point-in-time snapshot; publish should append to the live buffer and notify. Mixing the two over one mutable structure invites exactly this corruption.</li><li><strong>Defensive copying is cheap insurance.</strong> <code>list(self._buffer)</code> is a one-line change that prevents a hard-to-reproduce <code>RuntimeError</code>.</li><li><strong>Registration order matters.</strong> Register the observer, then snapshot — never replay over a structure the new observer can mutate.</li></ul>
+<p>For Python event streams, actor mailboxes, and UI store implementations alike, the principle is the same: treat an in-progress broadcast as immutable until it finishes.</p>
+<h2>Takeaways</h2>
+<ul><li>A ReplaySubject replaying a live <code>deque</code> to a newly subscribed observer can raise <code>RuntimeError: deque mutated during iteration</code> if that observer re-emits into the subject.</li><li>Reentrant emits can also leave a subscriber registered without a disposable <code>Subscription</code> handle and lose buffered values after the mutation point.</li><li>Snapshot the buffer with <code>list(self._buffer)</code> before iterating so reentrant mutations cannot corrupt the replay in progress.</li><li>The fix shipped in bad-antics/lateralus-lang PR #2999; the full suite (52 tests) passes.</li></ul>
+<hr>
+<p><strong>About the author.</strong> Ridham Bhalla is a Python/JavaScript automation developer based in Ludhiana, Punjab, India. He authored bug-fix PR #2999 in bad-antics/lateralus-lang, which resolved the reentrant-emit issue in the library's ReplaySubject.</p>
+<p><strong>Editor's note / AI disclosure.</strong> This article was drafted with AI assistance (drafting and structural suggestions) and reviewed for technical accuracy against the referenced bug fix. It reflects my own understanding of the issue and the fix; no claim is made that it was written without AI assistance.</p>
+</article>
+<p class="back"><a href="../index.html">← All samples</a></p>
+</main>
+<footer class="site"><p>Ridham Bhalla — Ludhiana, Punjab, India · <a href="https://github.com/ridham-0A34">GitHub</a></p></footer>
+</body>
+</html>
